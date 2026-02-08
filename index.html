@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>To-Do</title>
@@ -263,6 +264,30 @@
 <body>
   <div class="wrap">
     <header>
+    <div class="shell" style="margin-bottom:14px;">
+  <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <strong>Sync</strong>
+      <span id="authStatus" style="font-weight:700; color:rgba(31,47,40,.75);">
+        Not signed in
+      </span>
+    </div>
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <input
+        id="emailInput"
+        type="email"
+        placeholder="Email for magic link"
+        style="padding:12px 14px; border-radius:14px; border:1px solid rgba(31,47,40,.18); background: rgba(255,255,255,.72);"
+      />
+      <button id="sendLinkBtn" type="button">Send link</button>
+      <button id="signOutBtn" type="button" style="display:none;">
+        Sign out
+      </button>
+    </div>
+  </div>
+  <div id="syncMsg" style="margin-top:8px; font-weight:650; color:rgba(31,47,40,.70);"></div>
+</div>
+
       <div>
         <h1>To-Do</h1>
         <p class="sub">General has sections • click a section header to collapse</p>
@@ -333,6 +358,150 @@
   </div>
 
   <script>
+    // ---------- SUPABASE SYNC ----------
+const SUPABASE_URL = "https://xxubkmqrkdobynebltbx.supabase.co";
+const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh4dWJrbXFya2RvYnluZWJsdGJ4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzA1Nzk3MzYsImV4cCI6MjA4NjE1NTczNn0.herscDURVz3r9jhRipgV7Ri72K1X4RcbP7R6CiVAQqE";
+
+// IMPORTANT: use anon public key ONLY (not service_role)
+const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+let currentUser = null;
+let currentListId = null;
+let cloudReady = false;
+let saveTimer = null;
+
+const authStatus = document.getElementById("authStatus");
+const emailInput = document.getElementById("emailInput");
+const sendLinkBtn = document.getElementById("sendLinkBtn");
+const signOutBtn = document.getElementById("signOutBtn");
+const syncMsg = document.getElementById("syncMsg");
+
+function setSyncMsg(msg){ if (syncMsg) syncMsg.textContent = msg; }
+
+function updateAuthUI(){
+  if (!authStatus) return;
+  if (!currentUser){
+    authStatus.textContent = "Not signed in";
+    if (signOutBtn) signOutBtn.style.display = "none";
+    cloudReady = false;
+    return;
+  }
+  authStatus.textContent = `Signed in: ${currentUser.email || "user"}`;
+  if (signOutBtn) signOutBtn.style.display = "";
+}
+
+sendLinkBtn?.addEventListener("click", async () => {
+  const email = (emailInput.value || "").trim();
+  if (!email) return setSyncMsg("Enter an email first.");
+  setSyncMsg("Sending magic link...");
+  const { error } = await supabaseClient.auth.signInWithOtp({
+    email,
+    options: { emailRedirectTo: window.location.origin + window.location.pathname }
+  });
+  if (error) return setSyncMsg("Error sending link: " + error.message);
+  setSyncMsg("Check your email and click the link.");
+});
+
+signOutBtn?.addEventListener("click", async () => {
+  await supabaseClient.auth.signOut();
+  cloudReady = false;
+  currentUser = null;
+  currentListId = null;
+  updateAuthUI();
+  setSyncMsg("Signed out.");
+});
+
+async function initAuthAndSync(){
+  const { data: { session } } = await supabaseClient.auth.getSession();
+  currentUser = session?.user || null;
+  updateAuthUI();
+
+  supabaseClient.auth.onAuthStateChange(async (_event, session2) => {
+    currentUser = session2?.user || null;
+    updateAuthUI();
+    if (currentUser) await connectToSharedList();
+  });
+
+  if (currentUser) await connectToSharedList();
+}
+
+async function connectToSharedList(){
+  setSyncMsg("Connecting…");
+  cloudReady = false;
+  currentListId = null;
+
+  const { data: memberships, error: memErr } = await supabaseClient
+    .from("list_members")
+    .select("list_id")
+    .eq("user_id", currentUser.id)
+    .limit(1);
+
+  if (memErr) return setSyncMsg("Membership error: " + memErr.message);
+
+  if (memberships && memberships.length){
+    currentListId = memberships[0].list_id;
+    await pullFromCloud();
+    cloudReady = true;
+    return setSyncMsg("Synced ✅");
+  }
+
+  // If you have no membership yet, you are the "first user" creating the shared list.
+  const { data: newList, error: listErr } = await supabaseClient
+    .from("lists")
+    .insert({ name: "Shared List", created_by: currentUser.id })
+    .select("id")
+    .single();
+
+  if (listErr){
+    return setSyncMsg("No access yet (if this is your wife, you still need to add her as a member after she signs in).");
+  }
+
+  currentListId = newList.id;
+
+  const { error: addMeErr } = await supabaseClient
+    .from("list_members")
+    .insert({ list_id: currentListId, user_id: currentUser.id });
+
+  if (addMeErr) return setSyncMsg("Could not add self: " + addMeErr.message);
+
+  const initialState = getCurrentAppStateForCloud();
+  const { error: initErr } = await supabaseClient
+    .from("list_state")
+    .insert({ list_id: currentListId, state: initialState });
+
+  if (initErr) return setSyncMsg("Could not init state: " + initErr.message);
+
+  cloudReady = true;
+  setSyncMsg("Created shared list ✅ Synced ✅");
+}
+
+async function pullFromCloud(){
+  const { data, error } = await supabaseClient
+    .from("list_state")
+    .select("state")
+    .eq("list_id", currentListId)
+    .single();
+
+  if (error) return setSyncMsg("Load error: " + error.message);
+  if (data?.state) applyCloudStateToApp(data.state);
+}
+
+function scheduleCloudSave(){
+  if (!cloudReady || !currentListId || !currentUser) return;
+
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const payload = getCurrentAppStateForCloud();
+    const { error } = await supabaseClient
+      .from("list_state")
+      .update({ state: payload })
+      .eq("list_id", currentListId);
+
+    if (error) setSyncMsg("Save error: " + error.message);
+    else setSyncMsg("Synced ✅");
+  }, 600);
+}
+
     const STORAGE_KEY = "vibe_todo_v7_general_sections";
 
     // state = {
@@ -1082,8 +1251,20 @@
     }
 
     // ---------- Storage + migration ----------
+    function getCurrentAppStateForCloud(){
+  return state;
+}
+
+function applyCloudStateToApp(cloudState){
+  if (!cloudState || typeof cloudState !== "object") return;
+  state = cloudState;
+  inlineSubFor = null;
+  render();
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
     function save(){
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      scheduleCloudSave();
     }
 
     function loadWithMigration(){
@@ -1224,6 +1405,7 @@
     }
 
     render();
+    initAuthAndSync();
   </script>
 </body>
 </html>
