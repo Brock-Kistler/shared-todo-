@@ -448,7 +448,7 @@ async function connectToSharedList(){
   // If you have no membership yet, you are the "first user" creating the shared list.
   const { data: newList, error: listErr } = await supabaseClient
     .from("lists")
-    .insert({ name: "Shared List", created_by: currentUser.id })
+    .insert({ name: "Shared List" })
     .select("id")
     .single();
 
