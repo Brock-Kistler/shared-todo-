@@ -453,7 +453,7 @@ async function connectToSharedList(){
     .single();
 
   if (listErr){
-    return setSyncMsg("No access yet (if this is your wife, you still need to add her as a member after she signs in).");
+    return setSyncMsg("List create error: " + listErr.message);
   }
 
   currentListId = newList.id;
